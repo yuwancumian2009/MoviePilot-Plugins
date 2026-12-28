@@ -22,9 +22,18 @@ from typing import Any, Dict, Optional
 from urllib.parse import quote, unquote, urlparse, urlsplit
 
 from app.sdk.config import settings
-from app.helper.browser import PlaywrightHelper
 from app.sdk.logging import logger
 from curl_cffi import requests
+
+try:
+    from app.helper.browser import PlaywrightHelper
+except ImportError:
+    PlaywrightHelper = None
+
+try:
+    from app.sdk.browser import get_browser_queue_status
+except ImportError:
+    get_browser_queue_status = None
 
 try:
     from cloakbrowser import launch_context
@@ -35,6 +44,11 @@ try:
     from app.sdk.browser import launch_browser_context as _platform_launch_context
 except ImportError:
     _platform_launch_context = None
+
+try:
+    from app.sdk.browser import browser_context as _platform_browser_context
+except ImportError:
+    _platform_browser_context = None
 
 try:
     # v2 原生 / v3 兼容别名：平台通用的页面挑战识别（标题 + 选择器）
@@ -65,12 +79,15 @@ def platform_setting(name: str, default: Any = None) -> Any:
 IDLE_RELEASE_SECONDS = 120.0
 #: 空闲看门狗最长轮询间隔（秒）。
 _WATCHDOG_MAX_INTERVAL_SECONDS = 5.0
-#: 质询页正文特征。
+#: 质询页正文特征（命中即判定，不依赖状态码）。
 _CHALLENGE_MARKERS = (
     "cf-chl-", "challenges.cloudflare.com", "cf-browser-verification",
-    "cdn-cgi/challenge-platform", "enable javascript and cookies",
+    "enable javascript and cookies",
     "<title>just a moment", "verify you are human", "checking your browser",
 )
+#: Cloudflare JS Detections 会向所有页面注入该脚本，单独命中不足以判定质询；
+#: 仅在 403/503 拦截响应下作为质询证据。
+_CHALLENGE_WEAK_MARKERS = ("cdn-cgi/challenge-platform",)
 #: 403/503 + server: cloudflare 时的拦截页特征。
 _BLOCK_MARKERS = (
     "cloudflare", "attention required", "error 1020", "ray id:", "access denied",
@@ -87,6 +104,37 @@ _SOLVER_POLL_INTERVAL = 3.0
 _SOLVER_TASK_TYPE = "TurnstileTaskProxyless"
 #: 质询页找不到验证框且长时间无进展时的重载次数上限。
 _MAX_CHALLENGE_RELOADS = 1
+
+#: Cloudflare Turnstile 官方客户端错误码（中文说明，含是否可重试）。
+_TURNSTILE_ERROR_CODES: Dict[str, str] = {
+    "110100": "无效的 sitekey，请检查 Cloudflare 控制台配置（不可重试）",
+    "110110": "未找到 sitekey，请检查 sitekey 拼写与控制台配置（不可重试）",
+    "110200": "域名未授权，请在 Hostname Management 中添加当前域名（不可重试）",
+    "110600": "质询超时，访客时钟可能不准或质询耗时过长（可重试）",
+    "110620": "交互超时，访客未及时与组件交互，可调用 turnstile.reset() 重置（可重试）",
+    "200100": "时钟或缓存问题，访客时钟错误或质询被中间层缓存（不可重试）",
+    "200500": "iframe 加载失败，请检查 challenges.cloudflare.com 是否被拦截（可重试）",
+    "400020": "无效的 sitekey，请检查 Cloudflare 控制台配置（不可重试）",
+    "400021": "sitekey 域名不匹配，sitekey 区域与脚本标签域名不一致（不可重试）",
+    "400070": "sitekey 已禁用，请检查 Cloudflare 控制台（不可重试）",
+}
+
+
+def format_turnstile_error(code: Any) -> str:
+    """把 Cloudflare Turnstile 错误码转换为官方文档中文说明。"""
+    value = str(code or "").strip()
+    if not value:
+        return "验证失败（未返回错误码）"
+    if value in _TURNSTILE_ERROR_CODES:
+        return f"{value}：{_TURNSTILE_ERROR_CODES[value]}"
+    if value.startswith("300") or value.startswith("600"):
+        return f"{value}：通用质询失败，检测到机器人行为（可重试）"
+    if value == "verification_failed":
+        return "验证失败（未返回错误码）"
+    if value.isdigit():
+        return f"{value}：未知的 Turnstile 错误码"
+    return f"验证失败（{value}）"
+
 
 #: 本地 Turnstile 挂载页：渲染官方组件并换取一次性 token。
 TURNSTILE_MOUNT_HTML = """<!doctype html><html><head><meta charset="utf-8">
@@ -176,6 +224,11 @@ def is_cloudflare_challenge(
                 return True
         except Exception:
             pass
+    if (
+            status_code in {403, 503}
+            and any(marker in lowered for marker in _CHALLENGE_WEAK_MARKERS)
+    ):
+        return True
     return (
             status_code in {403, 503}
             and headers.get("server") == "cloudflare"
@@ -229,6 +282,41 @@ def browser_proxy(proxy: Any) -> Optional[Dict[str, str]]:
     return result
 
 
+def _platform_browser_available() -> bool:
+    """只把宿主已配置的浏览器视为平台实现；Lite 的零容量 SDK 不算可用。"""
+    if _platform_launch_context is None:
+        return False
+    if get_browser_queue_status is None:
+        return True
+    return get_browser_queue_status().limit > 0
+
+
+def _browser_disabled() -> bool:
+    """宿主和插件自带浏览器都不可用时才降级。"""
+    return (
+        not _platform_browser_available()
+        and launch_context is None
+    )
+
+
+class _PlatformBrowserLease:
+    """把 MoviePilot 浏览器上下文管理器适配为可复用的 ``close`` 对象。"""
+
+    def __init__(self, manager: Any, context: Any) -> None:
+        self._manager = manager
+        self._context = context
+        self._closed = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._context, name)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._manager.__exit__(None, None, None)
+
+
 def launch_challenge_context(proxy: Any):
     """拉起反盾浏览器上下文：优先平台接口（v3），回退 cloakbrowser（v2）。"""
     options = {
@@ -237,11 +325,15 @@ def launch_challenge_context(proxy: Any):
         "humanize": platform_setting("CLOAKBROWSER_HUMANIZE", True),
         "human_preset": platform_setting("CLOAKBROWSER_HUMAN_PRESET", "careful"),
     }
-    if _platform_launch_context is not None:
+    if _platform_browser_available():
+        if _platform_browser_context is not None:
+            manager = _platform_browser_context(**options)
+            return _PlatformBrowserLease(manager, manager.__enter__())
         return _platform_launch_context(**options)
-    if launch_context is None:
-        raise RuntimeError("未安装 cloakbrowser，无法拉起反盾浏览器上下文")
-    return launch_context(**options)
+    if launch_context is not None:
+        logger.info("宿主浏览器不可用，使用插件已安装的 cloakbrowser")
+        return launch_context(**options)
+    raise RuntimeError("当前环境未提供浏览器，无法拉起反盾浏览器上下文")
 
 
 def block_heavy_resources(page) -> None:
@@ -340,9 +432,8 @@ class BrowserPageSession:
         self._timeout = max(5, int(timeout or 30))
         self._prepare = prepare
         self._idle_seconds = max(1.0, float(idle_seconds or IDLE_RELEASE_SECONDS))
-        self._executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix=f"{self._name}-Browser"
-        )
+        self._executor = None
+        self._executor_lock = threading.Lock()
         self._context = None
         self._page = None
         self._current_proxy = None
@@ -366,6 +457,13 @@ class BrowserPageSession:
         """在会话线程内执行页面流程 ``callback(page)``。"""
         target_proxy = self._proxy if proxy is None else proxy
         budget = float(wait_timeout or 0) or (self._timeout + 60)
+        if _browser_disabled() or (_platform_launch_context is None and launch_context is None):
+            raise RuntimeError("当前 MoviePilot 环境不提供本地浏览器，请检查宿主能力或配置外部服务")
+        with self._executor_lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix=f"{self._name}-Browser"
+                )
         future = self._executor.submit(self._run, callback, target_proxy)
         return future.result(timeout=budget)
 
@@ -380,6 +478,8 @@ class BrowserPageSession:
 
     def close(self) -> None:
         """关闭浏览器上下文（释放动作在会话线程内执行）。"""
+        if self._executor is None:
+            return
         try:
             self._executor.submit(self._close_locked).result(timeout=5)
         except Exception:
@@ -496,7 +596,7 @@ def turnstile_page_token(
             return token
         error = str(state.get("error") or "")
         if error:
-            raise RuntimeError(f"{tag} Cloudflare 验证失败：{error}")
+            raise RuntimeError(f"{tag} Cloudflare 验证失败：{format_turnstile_error(error)}")
         if state.get("interactive") and not clicked and click_challenge is not None:
             clicked = bool(click_challenge())
         page.wait_for_timeout(200)
@@ -852,6 +952,24 @@ def playwright_snapshot(url: str, proxy: Any, timeout: int, gate):
             "user_agent": page.evaluate("navigator.userAgent") or "",
         }
 
+    # Lite 的 PlaywrightHelper.action 是空实现，独立安装的浏览器需直接打开页面。
+    if PlaywrightHelper is None or (
+        get_browser_queue_status is not None and not _platform_browser_available()
+    ):
+        if _browser_disabled():
+            return None
+
+        def local_snapshot():
+            context = launch_challenge_context(proxy)
+            try:
+                page = context.new_page()
+                page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
+                return snapshot(page)
+            finally:
+                context.close()
+
+        return gate.run(local_snapshot)
+
     return gate.run(lambda: PlaywrightHelper().action(
         url=url,
         callback=snapshot,
@@ -871,7 +989,7 @@ class CloudflareChallengeSolver:
             self, url: str, proxy: Any = None, timeout: int = 35
     ) -> Optional[Dict[str, Any]]:
         """过盾并提取 cookies/user_agent/html；无可用浏览器或失败返回 ``None``。"""
-        if _platform_launch_context is None and launch_context is None:
+        if _browser_disabled() or (_platform_launch_context is None and launch_context is None):
             return None
         host = urlsplit(url).netloc or url
         started = time.monotonic()

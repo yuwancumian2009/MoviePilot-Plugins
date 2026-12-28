@@ -1,5 +1,6 @@
 """HDHaven 统一网络请求、鉴权会话与风控客户端。"""
 
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
@@ -19,7 +20,7 @@ from ...utils.http_client import (
 )
 
 
-class HDHavenError(RuntimeError):
+class HDHavenWebError(RuntimeError):
     """HDHaven 请求、业务或鉴权错误。"""
 
     def __init__(self, message: str, code: str = "", status_code: int = 0):
@@ -28,8 +29,13 @@ class HDHavenError(RuntimeError):
         self.status_code = int(status_code or 0)
 
 
+def account_key(username: str) -> str:
+    """隔离不同网页账号的限流与缓存。"""
+    return username or "default"
+
+
 class HDHavenClient:
-    """HDHaven 接口请求与用户鉴权客户端。"""
+    """HDHaven WebAPI 接口请求与用户鉴权客户端。"""
 
     DEFAULT_BASE_URL = "https://hdhaven.com"
     _SESSION_DATA_KEY = "hdhaven_auth_session"
@@ -54,33 +60,14 @@ class HDHavenClient:
         self._save_data_func = save_data_func
 
         self._proxies = normalize_proxies(proxy)
-        self._session = requests.Session(impersonate="chrome")
-        # 站点按 Chromium 专有 sec-fetch-*/sec-ch-ua* 头判定浏览器，缺失即 403
-        self._session.headers.update({
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/128.0.0.0 Safari/537.36"
-            ),
-            "Accept": "*/*",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Referer": f"{self.base_url}/",
-            "Origin": self.base_url,
-            "sec-ch-ua": '"Chromium";v="128", "Not(A:Brand";v="24", "Google Chrome";v="128"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
-            "sec-fetch-dest": "empty",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-site": "same-origin",
-            "cache-control": "no-cache",
-            "pragma": "no-cache",
-        })
+        self._session = self._create_session()
 
         self._lock = threading.RLock()
         self._turnstile_solver: Optional[HDHavenTurnstile] = None
         self._turnstile_site_key: str = ""
 
-        session_key = f"hdhaven:{self.username or 'default'}"
+        self.account_key = account_key(self.username)
+        session_key = f"hdhaven:{self.account_key}"
         self._session_key = session_key
         self._request_gate = RequestGate.shared(
             "HDHaven API",
@@ -99,6 +86,30 @@ class HDHavenClient:
             request_window_seconds=60.0,
         )
         self._restore_session()
+
+    def _create_session(self) -> requests.Session:
+        """创建带浏览器指纹的会话；站点按 sec-fetch-*/sec-ch-ua* 头判定浏览器，缺失即 403。"""
+        session = requests.Session(impersonate="chrome")
+        session.headers.update({
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/128.0.0.0 Safari/537.36"
+            ),
+            "Accept": "*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": f"{self.base_url}/",
+            "Origin": self.base_url,
+            "sec-ch-ua": '"Chromium";v="128", "Not(A:Brand";v="24", "Google Chrome";v="128"',
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Windows"',
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-origin",
+            "cache-control": "no-cache",
+            "pragma": "no-cache",
+        })
+        return session
 
     def _restore_session(self) -> None:
         """从数据库恢复登录 Cookie 和 Token。"""
@@ -153,6 +164,36 @@ class HDHavenClient:
         except Exception as error:
             logger.debug(f"HDHaven 持久化登录状态失败：{error}")
 
+    def _reset_session(self) -> None:
+        """清空内存与持久化登录态，迫使下一次请求重新登录。"""
+        self.token = ""
+        try:
+            self._session.cookies.clear()
+        except Exception:
+            pass
+        if self._save_data_func:
+            try:
+                self._save_data_func(self._SESSION_DATA_KEY, {})
+            except Exception as error:
+                logger.debug(f"HDHaven 清理持久化登录状态失败：{error}")
+
+    @staticmethod
+    def _response_snippet(resp: Any, limit: int = 160) -> str:
+        """截取响应正文用于诊断，避免整页 HTML 进入日志与签到记录。"""
+        try:
+            text = str(getattr(resp, "text", "") or "")
+        except Exception:
+            return ""
+        return " ".join(text.split())[:limit]
+
+    @staticmethod
+    def _retryable_transport(method: str, path: str) -> bool:
+        """仅幂等请求自动重试传输错误；赌狗签到会扣积分，不得重试。"""
+        verb = str(method or "").upper()
+        if verb in {"GET", "HEAD"}:
+            return True
+        return verb == "POST" and str(path or "").rstrip("/") == "/api/account/checkin"
+
     @property
     def cooldown_remaining(self) -> float:
         return self._request_gate.cooldown_remaining
@@ -161,11 +202,11 @@ class HDHavenClient:
         if self.token and not force:
             return self.token
         if not self.username or not self.password:
-            raise HDHavenError("HDHaven 登录缺少用户名或密码", code="missing_credentials")
+            raise HDHavenWebError("HDHaven 登录缺少用户名或密码", code="missing_credentials")
 
         remaining = self.cooldown_remaining
         if remaining > 0:
-            raise HDHavenError(
+            raise HDHavenWebError(
                 f"HDHaven 处于风控冷却中（剩余 {remaining:.0f}s），暂缓登录",
                 code="rate_limited",
             )
@@ -177,14 +218,14 @@ class HDHavenClient:
                     self._turnstile_site_key = str(
                         (conf.json().get("data") or {}).get("turnstile_site_key") or ""
                     ).strip()
-            except HDHavenError:
+            except HDHavenWebError:
                 # 明确错误（如网页接口被关闭）需原样上报
                 raise
             except Exception as err:
                 logger.debug(f"HDHaven 获取 registration-config 失败：{err}")
 
         if not self._turnstile_site_key:
-            raise HDHavenError(
+            raise HDHavenWebError(
                 "HDHaven 无法获取 Cloudflare site key"
                 "（registration-config 未返回 turnstile_site_key）",
                 code="site_key_not_found",
@@ -197,7 +238,7 @@ class HDHavenClient:
             cf_token = self._turnstile_solver.token(site_key=self._turnstile_site_key, action="login", timeout=40)
         except Exception as err:
             self._request_gate.activate_cooldown(30, reason="Turnstile求解失败")
-            raise HDHavenError(f"HDHaven 人机验证获取失败：{err}", code="turnstile_failed") from err
+            raise HDHavenWebError(f"HDHaven 人机验证获取失败：{err}", code="turnstile_failed") from err
 
         payload = {
             "username": self.username,
@@ -217,20 +258,20 @@ class HDHavenClient:
                 retry_connection_errors=False,
             )
         except Exception as err:
-            raise HDHavenError(f"HDHaven 登录请求网络异常：{err}") from err
+            raise HDHavenWebError(f"HDHaven 登录请求网络异常：{err}") from err
 
         if is_cloudflare_challenge(resp.text, resp.status_code, resp.headers):
             self._request_gate.activate_cooldown(120, status=resp.status_code, reason="登录触发CF防护")
-            raise HDHavenError("HDHaven 登录触发 Cloudflare 安全验证", code="cf_blocked")
+            raise HDHavenWebError("HDHaven 登录触发 Cloudflare 安全验证", code="cf_blocked")
 
         try:
             data = resp.json()
         except ValueError as err:
-            raise HDHavenError("HDHaven 登录响应数据非有效 JSON", status_code=resp.status_code) from err
+            raise HDHavenWebError("HDHaven 登录响应数据非有效 JSON", status_code=resp.status_code) from err
 
         if resp.status_code not in (200, 201) or not data.get("success"):
             msg = data.get("message") or "用户名或密码错误"
-            raise HDHavenError(f"HDHaven 登录失败：{msg}", code="login_failed", status_code=resp.status_code)
+            raise HDHavenWebError(f"HDHaven 登录失败：{msg}", code="login_failed", status_code=resp.status_code)
 
         session_cookie = self._session.cookies.get("hdh_session")
         user_info = (data.get("data") or {}).get("user") or {}
@@ -250,12 +291,13 @@ class HDHavenClient:
             headers: Optional[Dict[str, str]] = None,
             timeout: int = 15,
             auto_login: bool = True,
+            _retried: bool = False,
     ) -> requests.Response:
         remaining = self.cooldown_remaining
         if remaining > 0:
             status = self._request_gate.cooldown_status
             status_label = f"HTTP {status}" if status else "风险保护"
-            raise HDHavenError(
+            raise HDHavenWebError(
                 f"HDHaven 处于{status_label}冷却期，跳过请求（剩余 {int(remaining + 0.999)} 秒）",
                 code="rate_limited",
                 status_code=status,
@@ -281,24 +323,67 @@ class HDHavenClient:
                 retry_connection_errors=True,
             )
         except RequestGateCooldown as err:
-            raise HDHavenError(f"HDHaven 处于冷却期：{err}", code="rate_limited", status_code=err.status) from err
+            raise HDHavenWebError(f"HDHaven 处于冷却期：{err}", code="rate_limited", status_code=err.status) from err
         except RequestGateCancelled as err:
-            raise HDHavenError("HDHaven 请求已取消", code="cancelled") from err
+            raise HDHavenWebError("HDHaven 请求已取消", code="cancelled") from err
         except Exception as err:
-            raise HDHavenError(f"HDHaven 请求网络失败：{err}") from err
+            if not _retried and isinstance(
+                    err, requests.exceptions.SessionClosed
+            ):
+                # 热重载等场景下会话对象已被关闭：重建会话并沿用 Cookie 后重试
+                logger.warning(f"HDHaven 会话已被关闭（{err}），重建会话后重试一次")
+                try:
+                    cookies = self._session.cookies.get_dict()
+                except Exception:
+                    cookies = {}
+                self._session = self._create_session()
+                for name, value in cookies.items():
+                    self._session.cookies.set(name, value)
+                return self.request(
+                    method, path, params, json_data, headers, timeout,
+                    auto_login=False, _retried=True,
+                )
+            if not _retried and self._retryable_transport(method, path):
+                logger.warning(f"HDHaven 请求失败（{err}），改用 Connection: close 重试一次")
+                return self.request(
+                    method,
+                    path,
+                    params,
+                    json_data,
+                    {**req_headers, "Connection": "close"},
+                    timeout,
+                    auto_login=False,
+                    _retried=True,
+                )
+            raise HDHavenWebError(f"HDHaven 请求网络失败：{err}") from err
 
         if is_cloudflare_challenge(resp.text, resp.status_code, resp.headers):
             self._request_gate.activate_cooldown(120, status=resp.status_code, reason="接口触发Cloudflare质询")
-            raise HDHavenError("HDHaven 触发 Cloudflare 质询拦截", code="cf_blocked", status_code=resp.status_code)
+            raise HDHavenWebError("HDHaven 触发 Cloudflare 质询拦截", code="cf_blocked", status_code=resp.status_code)
 
-        if (
-                resp.status_code == 403
-                and "BROWSER_REQUIRED" in str(getattr(resp, "text", "") or "")
-        ):
-            raise HDHavenError(
-                "HDHaven 网页接口已限制程序访问（BROWSER_REQUIRED）；"
-                "站点要求改用 OPENAPI 授权（个人中心 /me#openapi），当前渠道暂不支持",
-                code="browser_required",
+        if resp.status_code == 403:
+            body = str(getattr(resp, "text", "") or "")
+            if "BROWSER_REQUIRED" in body:
+                raise HDHavenWebError(
+                    "HDHaven 网页接口已限制程序访问（BROWSER_REQUIRED）；"
+                    "请在配置中切换到 OpenAPI 模式（个人中心 /me#openapi 授权）",
+                    code="browser_required",
+                    status_code=403,
+                )
+            snippet = self._response_snippet(resp)
+            if self.token and auto_login and self.username and self.password and not _retried:
+                logger.warning(
+                    f"HDHaven 接口返回 403（{snippet or '空响应'}），清空会话并重新登录后重试"
+                )
+                self._reset_session()
+                self.login(force=True)
+                return self.request(
+                    method, path, params, json_data, headers, timeout,
+                    auto_login=False, _retried=True,
+                )
+            raise HDHavenWebError(
+                f"HDHaven 请求被拒绝（HTTP 403）：{snippet or '空响应'}",
+                code="forbidden",
                 status_code=403,
             )
 
@@ -311,18 +396,23 @@ class HDHavenClient:
 
         if resp.status_code == 429:
             self._request_gate.activate_cooldown(60, status=429, reason="接口触发429限流")
-            raise HDHavenError("HDHaven 访问过于频繁（429 Too Many Requests）", code="rate_limited", status_code=429)
+            raise HDHavenWebError("HDHaven 访问过于频繁（429 Too Many Requests）", code="rate_limited", status_code=429)
 
         return resp
 
     def get_account_info(self) -> Dict[str, Any]:
         resp = self.request("GET", "/api/auth/me")
         if resp.status_code != 200:
-            raise HDHavenError(f"获取个人信息失败：HTTP {resp.status_code}", status_code=resp.status_code)
+            snippet = self._response_snippet(resp)
+            raise HDHavenWebError(
+                f"获取个人信息失败：HTTP {resp.status_code}"
+                + (f"：{snippet}" if snippet else ""),
+                status_code=resp.status_code,
+            )
         try:
             payload = resp.json() or {}
         except Exception as err:
-            raise HDHavenError(f"解析个人信息失败：{err}") from err
+            raise HDHavenWebError(f"解析个人信息失败：{err}") from err
 
         data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
         level_obj = data.get("level") if isinstance(data.get("level"), dict) else {}
@@ -347,42 +437,6 @@ class HDHavenClient:
         }
 
     def checkin(self, mode: str = "normal") -> Dict[str, Any]:
-        """签到；持久化会话若已失效，自动强制重新登录后重试一次。"""
-        try:
-            return self._checkin_once(mode)
-        except HDHavenError as err:
-            if err.status_code == 409 or "今日已签到" in str(err):
-                return self._already_checked_in(mode)
-            # 恢复的 Cookie/Token 可能已在站点侧过期（长期未访问/断网），重新登录后再试一次
-            try:
-                self.token = ""
-                # 清理站点侧已失效的 Cookie，否则 registration-config 拿不到 turnstile site key
-                self._session.cookies.clear()
-                self.login(force=True)
-            except Exception as login_err:  # noqa: BLE001
-                logger.debug(f"HDHaven 重新登录失败，保留原始错误：{login_err}")
-                raise err from None
-            try:
-                return self._checkin_once(mode)
-            except HDHavenError as retry_err:
-                if retry_err.status_code == 409 or "今日已签到" in str(retry_err):
-                    return self._already_checked_in(mode)
-                raise
-
-    def _already_checked_in(self, mode: str) -> Dict[str, Any]:
-        mode_text = "赌狗签到" if str(mode or "normal").strip().lower() == "gambler" else "普通签到"
-        return {
-            "success": True,
-            "already_checked_in": True,
-            "status": "今日已签到",
-            "message": f"今日已{mode_text}，无需重复签到",
-            "signin_points": 0,
-            "points_change": 0,
-            "signin_days": None,
-            "status_code": 200,
-        }
-
-    def _checkin_once(self, mode: str = "normal") -> Dict[str, Any]:
         is_gambler = str(mode or "normal").strip().lower() == "gambler"
         endpoint = "/api/account/checkin/gamble" if is_gambler else "/api/account/checkin"
         mode_text = "赌狗签到" if is_gambler else "普通签到"
@@ -402,7 +456,7 @@ class HDHavenClient:
             payload = resp.json() if resp.status_code in (200, 201) else {}
             if not payload.get("success"):
                 msg = payload.get("message") or f"{mode_text}失败"
-                raise HDHavenError(msg, status_code=resp.status_code)
+                raise HDHavenWebError(msg, status_code=resp.status_code)
             data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
             gain = int(data.get("earned") if data.get("earned") is not None else (
                         data.get("reward") or data.get("points") or 5))
@@ -425,7 +479,7 @@ class HDHavenClient:
                 "signin_days": None,
                 "status_code": 200,
             }
-        except HDHavenError as err:
+        except HDHavenWebError as err:
             if err.status_code == 409 or "今日已签到" in str(err):
                 return {
                     "success": True,
@@ -447,3 +501,7 @@ class HDHavenClient:
             self._session.close()
         except Exception:
             pass
+
+
+# 兼容移植插件的旧导入名
+HDHavenError = HDHavenWebError

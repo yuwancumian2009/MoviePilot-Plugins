@@ -35,6 +35,7 @@ from app.schemas.types import NotificationType
 
 from .vendor.search.dian115.client import Dian115Client, Dian115Error
 from .vendor.search.hdhaven.client import HDHavenClient, HDHavenError
+from .vendor.search.hdhaven.open.client import HDHavenOpenAPIClient, HDHavenOpenAPIError
 from .vendor.search.hdhive.open.client import HDHiveOpenAPIClient, HDHiveOpenAPIError
 from .vendor.search.hdhive.web.client import HDHiveClient, HDHiveWebError
 from .vendor.search.juying.client import JuyingClient, JuyingError
@@ -156,7 +157,7 @@ class SearchChannelCheckin(_PluginBase):
     plugin_name = "搜索渠道签到"
     plugin_desc = "给 Dian115 / HDHaven / HDHive / 聚影 / 蜗牛 等搜索渠道每天自动签到。"
     plugin_icon = "mdi-calendar-check-outline"
-    plugin_version = "2.0.6"
+    plugin_version = "2.1.0"
     plugin_author = "yuwancumian2009"
     author_url = "https://github.com/yuwancumian2009"
     plugin_config_prefix = "searchchannelcheckin_"
@@ -184,14 +185,21 @@ class SearchChannelCheckin(_PluginBase):
         "hdhaven": {
             "name": "HDHaven",
             "icon": "mdi-movie-open-star-outline",
-            "hint": "赌狗签到有几率暴击获得多倍积分，也有几率扣除积分。",
+            "hint": "赌狗签到有几率暴击获得多倍积分，也有几率扣除积分。"
+                    "网页登录提示「不支持安全会话绑定」时，请改用 OpenAPI（我的应用签发的 App Key + OAuth Access Token）。",
             "modes": [("normal", "普通签到"), ("gambler", "赌狗签到")],
             "default_mode": "normal",
-            "required": ["username", "password"],
+            "required": ["query_mode"],
             "fields": [
                 {"key": "base_url", "label": "服务地址", "default": "https://hdhaven.com", "cols": 12},
-                {"key": "username", "label": "用户名", "cols": 6},
-                {"key": "password", "label": "密码", "type": "password", "cols": 6},
+                {"key": "query_mode", "label": "接入方式", "type": "select", "default": "web", "cols": 6,
+                 "items": [{"title": "网页登录（账号密码）", "value": "web"},
+                           {"title": "OpenAPI（应用授权）", "value": "api"}]},
+                {"key": "username", "label": "网页登录账号", "cols": 6},
+                {"key": "password", "label": "网页登录密码", "type": "password", "cols": 6},
+                {"key": "api_key", "label": "OpenAPI App Key", "type": "password", "cols": 6},
+                {"key": "client_id", "label": "OpenAPI Client ID", "cols": 6},
+                {"key": "access_token", "label": "OpenAPI Access Token", "type": "password", "cols": 12},
             ],
         },
         "hdhive": {
@@ -994,6 +1002,20 @@ class SearchChannelCheckin(_PluginBase):
                 lottery_count=_as_int(cfg.get("lottery_count"), 0, 0, 20),
             )
         if key == "hdhaven":
+            if _as_str(cfg.get("query_mode"), "web") == "api":
+                app_key = cfg.get("api_key")
+                access_token = cfg.get("access_token")
+                if not app_key or not access_token:
+                    return None
+                return HDHavenOpenAPIClient(
+                    app_key=app_key,
+                    client_id=cfg.get("client_id") or "",
+                    access_token=access_token,
+                    base_url=cfg.get("base_url") or "https://hdhaven.com",
+                    proxy=proxy,
+                    timeout=60,
+                    request_interval=2.0,
+                )
             if not cfg.get("username") or not cfg.get("password"):
                 return None
             return HDHavenClient(
@@ -1060,6 +1082,8 @@ class SearchChannelCheckin(_PluginBase):
     def _channel_ready(self, key: str) -> bool:
         """渠道凭据是否齐全（与客户端构造条件一致）。"""
         cfg = self._configs.get(key, {})
+        if key == "hdhaven" and _as_str(cfg.get("query_mode"), "web") == "api":
+            return bool(cfg.get("api_key") and cfg.get("access_token"))
         if key == "hdhive":
             if _as_str(cfg.get("query_mode"), "web") == "api":
                 return bool(cfg.get("api_key") and cfg.get("client_id"))
@@ -1070,6 +1094,8 @@ class SearchChannelCheckin(_PluginBase):
     def _missing_hint(self, key: str) -> str:
         """未配置时给用户看的提示。"""
         cfg = self._configs.get(key, {})
+        if key == "hdhaven" and _as_str(cfg.get("query_mode"), "web") == "api":
+            return "请填写 HDHaven OpenAPI App Key 与 Access Token"
         if key == "hdhive" and _as_str(cfg.get("query_mode"), "web") == "api":
             return "请填写 OpenAPI 应用 Secret 与 Client ID"
         spec = self.CHANNELS[key]
