@@ -360,12 +360,15 @@ class ServerActionProtocol:
             base_url: str = "https://re0.me",
             refresh_action: bool = False,
             retry_token: bool = True,
-            on_page: Optional[Callable[[Any], None]] = None,
+            on_page: Optional[Callable[[Any], bool]] = None,
     ) -> ServerActionResponse:
         """预检首页、发现并提交签到 Action。"""
         page_response = self.preflight(request, "/", require_token=False)
-        if on_page:
-            on_page(page_response)
+        if on_page and on_page(page_response) is True:
+            return ServerActionResponse(
+                status_code=200, body=b"", text="",
+                payload={"data": {"already_checked_in": True}},
+            )
         action_id = self._cached_action(
             "checkin",
             lambda: self.discover(
@@ -594,8 +597,57 @@ def _json_objects(values: Iterable[Any]) -> List[Dict[str, Any]]:
     return objects
 
 
+def _action_chunk_payload(text: str) -> Optional[Dict[str, Any]]:
+    """Action 的结果固定落在 Flight 响应的 1 号分块中。
+
+    Next.js 会把页面组件树也塞进同一条 RSC 流里，树节点内部常带有
+    ``{"response": {"success": true, "data": {...}}}`（例如站点公告），
+    如果随便拿一个 success 对象当结果，就会把公告误判成签到回执。
+    """
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        match = FLIGHT_LINE_RE.match(stripped)
+        if not match:
+            continue
+        chunk_id = stripped.split(":", 1)[0].strip().lower()
+        if chunk_id != "1":
+            continue
+        try:
+            item = json.loads(match.group(1))
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(item, dict):
+            return None
+        error = item.get("error")
+        if isinstance(error, dict) and (error.get("message") or error.get("code")):
+            description = str(error.get("description") or "").strip()
+            message = str(error.get("message") or "").strip()
+            return {
+                "success": False,
+                "message": description or message or "操作失败",
+                "description": description,
+                "code": str(error.get("code") or item.get("code") or ""),
+                "error": error,
+                "data": (
+                    error.get("data")
+                    if isinstance(error.get("data"), dict)
+                    else {}
+                ),
+            }
+        response = item.get("response")
+        if isinstance(response, dict) and response:
+            return response
+        if "success" in item:
+            return item
+        return None
+    return None
+
+
 def server_action_payload(text: str) -> Optional[Dict[str, Any]]:
-    """提取 Action 业务响应；优先提取成功的 response 载荷，避免被组件树 error 误判。"""
+    """提取 Action 业务响应；优先 Action 结果分块，避免被组件树误判。"""
+    direct = _action_chunk_payload(text)
+    if direct is not None:
+        return direct
     objects = _json_objects(_json_values(text))
     for item in objects:
         response = item.get("response")

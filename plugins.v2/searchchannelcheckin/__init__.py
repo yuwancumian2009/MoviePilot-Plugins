@@ -28,13 +28,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pytz
 
-from app.core.config import settings
-from app.log import logger
-from app.plugins import _PluginBase
+from app.sdk.config import settings
+from app.sdk.logging import logger
+from app.sdk.plugin import _PluginBase
 from app.schemas.types import NotificationType
 
 from .vendor.search.dian115.client import Dian115Client, Dian115Error
 from .vendor.search.hdhaven.client import HDHavenClient, HDHavenError
+from .vendor.search.hdhaven.open.client import HDHavenOpenAPIClient, HDHavenOpenAPIError
 from .vendor.search.hdhive.open.client import HDHiveOpenAPIClient, HDHiveOpenAPIError
 from .vendor.search.hdhive.web.client import HDHiveClient, HDHiveWebError
 from .vendor.search.juying.client import JuyingClient, JuyingError
@@ -133,6 +134,21 @@ def _as_str(value: Any, default: str = "") -> str:
         return default
     return str(value).strip()
 
+# 渠道常把状态直接写成英文（success/failed…），通知和页面里统一换成中文
+_STATUS_WORDS = {
+    "success": "签到成功", "succeeded": "签到成功", "succeed": "签到成功",
+    "ok": "签到成功", "true": "签到成功", "done": "签到成功",
+    "failed": "签到失败", "fail": "签到失败", "false": "签到失败", "error": "签到失败",
+}
+
+
+def _humanize_status(value: Any, default: str = "") -> str:
+    """渠道直出的英文状态词换成中文；其它文本（含附带说明）原样返回。"""
+    raw = _as_str(value, default)
+    if not raw:
+        return default
+    return _STATUS_WORDS.get(raw.lower().rstrip("!.。"), raw)
+
 
 class SearchChannelCheckin(_PluginBase):
     """搜索渠道签到插件。"""
@@ -141,7 +157,7 @@ class SearchChannelCheckin(_PluginBase):
     plugin_name = "搜索渠道签到"
     plugin_desc = "给 Dian115 / HDHaven / HDHive / 聚影 / 蜗牛 等搜索渠道每天自动签到。"
     plugin_icon = "mdi-calendar-check-outline"
-    plugin_version = "1.0.3"
+    plugin_version = "2.1.1"
     plugin_author = "yuwancumian2009"
     author_url = "https://github.com/yuwancumian2009"
     plugin_config_prefix = "searchchannelcheckin_"
@@ -169,14 +185,21 @@ class SearchChannelCheckin(_PluginBase):
         "hdhaven": {
             "name": "HDHaven",
             "icon": "mdi-movie-open-star-outline",
-            "hint": "赌狗签到有几率暴击获得多倍积分，也有几率扣除积分。",
+            "hint": "赌狗签到有几率暴击获得多倍积分，也有几率扣除积分。"
+                    "网页登录提示「不支持安全会话绑定」时，请改用 OpenAPI（我的应用签发的 App Key + OAuth Access Token）。",
             "modes": [("normal", "普通签到"), ("gambler", "赌狗签到")],
             "default_mode": "normal",
-            "required": ["username", "password"],
+            "required": ["query_mode"],
             "fields": [
                 {"key": "base_url", "label": "服务地址", "default": "https://hdhaven.com", "cols": 12},
-                {"key": "username", "label": "用户名", "cols": 6},
-                {"key": "password", "label": "密码", "type": "password", "cols": 6},
+                {"key": "query_mode", "label": "接入方式", "type": "select", "default": "web", "cols": 6,
+                 "items": [{"title": "网页登录（账号密码）", "value": "web"},
+                           {"title": "OpenAPI（应用授权）", "value": "api"}]},
+                {"key": "username", "label": "网页登录账号", "cols": 6},
+                {"key": "password", "label": "网页登录密码", "type": "password", "cols": 6},
+                {"key": "api_key", "label": "OpenAPI App Key", "type": "password", "cols": 6},
+                {"key": "client_id", "label": "OpenAPI Client ID", "cols": 6},
+                {"key": "access_token", "label": "OpenAPI Access Token", "type": "password", "cols": 12},
             ],
         },
         "hdhive": {
@@ -850,8 +873,8 @@ class SearchChannelCheckin(_PluginBase):
         now = self._now()
         result = result or {}
         success = _as_bool(result.get("success"), False)
-        status_text = _as_str(result.get("status"), "")
-        message = _as_str(result.get("message"), "")
+        status_text = _humanize_status(result.get("status"), "")
+        message = _humanize_status(result.get("message"), "")
         already = _as_bool(result.get("already_checked_in"), False)
         if not already and success and ("已签到" in status_text or "已签到" in message):
             already = True
@@ -906,6 +929,12 @@ class SearchChannelCheckin(_PluginBase):
         """发送签到结果通知，失败项单独列出。"""
         if not results:
             return
+        # 渠道没在签到结果里回报总积分时，退回用历史里该渠道最后一次记录的总积分
+        points_map: Dict[str, Any] = {}
+        try:
+            points_map = {str(i.get("key")): i.get("points") for i in self.overview() if isinstance(i, dict)}
+        except Exception as error:
+            logger.debug(f"搜索渠道签到：读取渠道总积分失败：{error}")
         lines = [f"【搜索渠道签到】{source} {self._last_run_at}"]
         for item in results:
             if item.get("already_checked_in"):
@@ -917,12 +946,24 @@ class SearchChannelCheckin(_PluginBase):
             else:
                 mark = "❌"
                 tail = item.get("message") or "签到失败"
+            # 明细括号：增减分 + 签到后总积分（都没有就不加括号）
+            details: List[str] = []
             change = item.get("points_change")
-            try:
-                change_text = f"（{int(change):+d}）" if change not in (None, "") else ""
-            except (TypeError, ValueError):
-                change_text = ""
-            lines.append(f"{mark} {item.get('channel_name')}：{tail}{change_text}")
+            if change not in (None, ""):
+                try:
+                    details.append(f"{int(change):+d}")
+                except (TypeError, ValueError):
+                    pass
+            after = item.get("points_after")
+            if after in (None, ""):
+                after = points_map.get(str(item.get("channel")))
+            if after not in (None, ""):
+                try:
+                    details.append(f"总积分 {int(after)}")
+                except (TypeError, ValueError):
+                    pass
+            detail_text = f"（{'，'.join(details)}）" if details else ""
+            lines.append(f"{mark} {item.get('channel_name')}：{tail}{detail_text}")
         try:
             self.post_message(
                 mtype=NotificationType.Plugin,
@@ -961,6 +1002,20 @@ class SearchChannelCheckin(_PluginBase):
                 lottery_count=_as_int(cfg.get("lottery_count"), 0, 0, 20),
             )
         if key == "hdhaven":
+            if _as_str(cfg.get("query_mode"), "web") == "api":
+                app_key = cfg.get("api_key")
+                access_token = cfg.get("access_token")
+                if not app_key or not access_token:
+                    return None
+                return HDHavenOpenAPIClient(
+                    app_key=app_key,
+                    client_id=cfg.get("client_id") or "",
+                    access_token=access_token,
+                    base_url=cfg.get("base_url") or "https://hdhaven.com",
+                    proxy=proxy,
+                    timeout=60,
+                    request_interval=2.0,
+                )
             if not cfg.get("username") or not cfg.get("password"):
                 return None
             return HDHavenClient(
@@ -1027,6 +1082,8 @@ class SearchChannelCheckin(_PluginBase):
     def _channel_ready(self, key: str) -> bool:
         """渠道凭据是否齐全（与客户端构造条件一致）。"""
         cfg = self._configs.get(key, {})
+        if key == "hdhaven" and _as_str(cfg.get("query_mode"), "web") == "api":
+            return bool(cfg.get("api_key") and cfg.get("access_token"))
         if key == "hdhive":
             if _as_str(cfg.get("query_mode"), "web") == "api":
                 return bool(cfg.get("api_key") and cfg.get("client_id"))
@@ -1037,6 +1094,8 @@ class SearchChannelCheckin(_PluginBase):
     def _missing_hint(self, key: str) -> str:
         """未配置时给用户看的提示。"""
         cfg = self._configs.get(key, {})
+        if key == "hdhaven" and _as_str(cfg.get("query_mode"), "web") == "api":
+            return "请填写 HDHaven OpenAPI App Key 与 Access Token"
         if key == "hdhive" and _as_str(cfg.get("query_mode"), "web") == "api":
             return "请填写 OpenAPI 应用 Secret 与 Client ID"
         spec = self.CHANNELS[key]

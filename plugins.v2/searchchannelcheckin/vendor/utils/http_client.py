@@ -10,13 +10,15 @@ from functools import partial
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
-from app.log import logger
+from app.sdk.logging import logger
 from curl_cffi import requests
 
 TRANSIENT_REQUEST_EXCEPTIONS = (
     requests.exceptions.Timeout,
     requests.exceptions.ConnectionError,
     requests.exceptions.SSLError,
+    # 会话对象被热重载关闭后仍在途的请求，重建会话即可恢复
+    requests.exceptions.SessionClosed,
 )
 
 
@@ -327,7 +329,8 @@ class RequestGate:
             self, seconds: int, status: int = 0, reason: str = "风险保护"
     ) -> None:
         """由协议层识别到软风控信号时主动开启共享冷却。"""
-        normalized_seconds = max(1, min(int(seconds or 1), 3 * 60))
+        # 调用方可能透传服务端 Retry-After，这里只做上限保护，不截短服务端等待时长。
+        normalized_seconds = max(1, min(int(seconds or 1), 24 * 3600))
         with self._lock:
             cooldown_until = time.monotonic() + normalized_seconds
             if cooldown_until >= self._cooldown_until:
